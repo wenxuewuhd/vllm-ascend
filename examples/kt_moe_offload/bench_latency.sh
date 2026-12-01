@@ -171,10 +171,13 @@ def one(_):
         # ignore_eos pins the generated length: total tokens = requests x
         # max_tokens regardless of sampling, so runs stay comparable.
         "ignore_eos": True,
+        "return_token_ids": True,
+        "stream_options": {"include_usage": True},
     }).encode()
     req = urllib.request.Request(url, body, {"Content-Type": "application/json"})
     t0 = time.perf_counter()
     ttft, ntok, last = None, 0, t0
+    usage = None
     with urllib.request.urlopen(req, timeout=3600) as r:
         for raw in r:
             line = raw.decode().strip()
@@ -183,13 +186,20 @@ def one(_):
             if line == "data: [DONE]":
                 break
             chunk = json.loads(line[6:])
-            text = chunk["choices"][0].get("text") or ""
-            if not text:
+            if not chunk["choices"]:
+                usage = chunk.get("usage", usage)
                 continue
-            if ttft is None:
-                ttft = time.perf_counter() - t0
-            ntok += 1
+            token_ids = chunk["choices"][0]["token_ids"]
+            if not token_ids:
+                continue
             last = time.perf_counter()
+            if ttft is None:
+                ttft = last - t0
+            ntok += len(token_ids)
+        else:
+            raise ValueError("response is missing [DONE]")
+    if not usage or (usage["prompt_tokens"], usage["completion_tokens"], ntok) != (real_ptok, gtok, gtok):
+        raise ValueError(f"unexpected token counts: ids={ntok}, usage={usage}")
     if ttft is None or ntok < 2:
         return None
     # TPOT excludes the first token: it is (decode wall time) / (tokens - 1),
@@ -203,8 +213,6 @@ wall = time.perf_counter() - t_start
 
 if not rows:
     sys.exit("no request produced tokens -- nothing measured")
-bad = nreq - len(rows)
-short = [r for r in rows if r[2] != gtok]
 ttfts = sorted(r[0] for r in rows)
 tpots = sorted(r[1] for r in rows)
 def pct(v, q):
@@ -221,10 +229,4 @@ if len(rows) > 1:
     print(f"  spread: TTFT sd {statistics.stdev(ttfts):.2f} s, "
           f"TPOT sd {statistics.stdev(tpots):.2f} ms"
           f"   <- quote this next to any mean")
-if bad:
-    print(f"  🔴 {bad} request(s) produced no tokens -- the means above are over "
-          f"the rest, which is a different workload than requested")
-if short:
-    print(f"  🔴 {len(short)} request(s) stopped before {gtok} tokens; "
-          f"ignore_eos did not hold and the run is not comparable")
 PY
